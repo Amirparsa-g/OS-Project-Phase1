@@ -83,6 +83,7 @@ int             cpuid(void);
 void            kexit(int);
 int             kfork(void);
 int             growproc(int);
+int             kgetprocs(uint64, int);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);
 void            proc_freepagetable(pagetable_t, uint64);

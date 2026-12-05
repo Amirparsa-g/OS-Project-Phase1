@@ -92,7 +92,9 @@ struct proc {
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
 
-  // these are private to the process, so p->lock need not be held.
+  // sz and name: writes and reads by other processes require p->lock.
+  // The owning process may read them without the lock.
+  // The other fields below are private, so p->lock need not be held.
   uint64 kstack;               // Virtual address of kernel stack
   uint64 sz;                   // Size of process memory (bytes)
   pagetable_t pagetable;       // User page table

@@ -23,6 +23,17 @@ sys_getpid(void)
 }
 
 uint64
+sys_getprocs(void)
+{
+  uint64 addr;
+  int max;
+
+  argaddr(0, &addr);
+  argint(1, &max);
+  return kgetprocs(addr, max);
+}
+
+uint64
 sys_fork(void)
 {
   return kfork();
@@ -42,10 +53,11 @@ sys_sbrk(void)
   uint64 addr;
   int t;
   int n;
+  struct proc *p = myproc();
 
   argint(0, &n);
   argint(1, &t);
-  addr = myproc()->sz;
+  addr = p->sz;
 
   if (t == SBRK_EAGER || n < 0) {
     if (growproc(n) < 0) {
@@ -59,7 +71,10 @@ sys_sbrk(void)
       return -1;
     if (addr + n > TRAPFRAME)
       return -1;
-    myproc()->sz += n;
+    // Publish the logical size under the lock used by getprocs readers.
+    acquire(&p->lock);
+    p->sz += n;
+    release(&p->lock);
   }
   return addr;
 }

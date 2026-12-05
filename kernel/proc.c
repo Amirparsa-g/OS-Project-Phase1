@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pinfo.h"
+
+_Static_assert(NPROC * sizeof(struct pinfo) <= PGSIZE,
+               "pinfo snapshot exceeds one page");
 
 struct cpu cpus[NCPU];
 
@@ -249,8 +253,61 @@ growproc(int n)
   } else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
+  // Publish the new logical size to getprocs after the VM work is done.
+  acquire(&p->lock);
   p->sz = sz;
+  release(&p->lock);
   return 0;
+}
+
+// Collect process observations, then copy them out without process locks.
+// States may change during the scan; this is not an atomic system snapshot.
+int
+kgetprocs(uint64 addr, int max)
+{
+  struct proc *p;
+  struct proc *caller = myproc();
+  struct pinfo *info;
+  int n = 0;
+  uint64 len;
+
+  if (addr == 0 || max <= 0)
+    return -1;
+  if (max > NPROC)
+    max = NPROC;
+
+  info = kalloc();
+  if (info == 0)
+    return -1;
+  // Clear names and ABI padding as well as the fields we explicitly fill.
+  memset(info, 0, PGSIZE);
+
+  acquire(&wait_lock);
+  for (p = proc; p < &proc[NPROC] && n < max; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED) {
+      info[n].pid = p->pid;
+      // wait_lock keeps the parent relationship and its PID stable.
+      info[n].ppid = p->parent ? p->parent->pid : 0;
+      info[n].state = p->state;
+      info[n].sz = p->sz;
+      safestrcpy(info[n].name, p->name, sizeof(info[n].name));
+      n++;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  // Validate only the bytes collected, using subtraction to avoid overflow.
+  len = n * sizeof(struct pinfo);
+  if (addr > caller->sz || len > caller->sz - addr) {
+    kfree(info);
+    return -1;
+  }
+  // copyout may allocate lazy pages or partially copy before failing.
+  int result = copyout(caller->pagetable, caller->sz, addr, (char *)info, len);
+  kfree(info);
+  return result < 0 ? -1 : n;
 }
 
 // Create a new process, copying the parent.
