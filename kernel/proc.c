@@ -502,7 +502,7 @@ kwait(uint64 addr)
   }
 }
 
-// RR remains the scheduler in every build, including MLFQ/CFS placeholders.
+// Selection still scans in RR order; MLFQ adds only Q1 quantum enforcement.
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -528,11 +528,20 @@ scheduler(void)
 
     int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
+#ifdef MLFQ_QUANTUM_TRACE
+      int trace_pid = 0, trace_queue = 0;
+      uint trace_ticks = 0;
+      enum procstate trace_state = UNUSED;
+#endif
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
+#ifdef SCHEDULER_MLFQ
+        // A fresh turn follows every yield, wakeup, or process migration.
+        p->quantum_ticks = 0;
+#endif
         p->state = RUNNING;
         c->proc = p;
         swtch(&c->context, &p->context);
@@ -544,8 +553,29 @@ scheduler(void)
         // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
+#ifdef MLFQ_QUANTUM_TRACE
+        // Copy the completed turn under the lock, but print after releasing it.
+        // Omit zero-tick sleeps (e.g. UART writes) to avoid console flooding.
+        if (p->queue_level == MLFQ_Q1 &&
+            (p->quantum_ticks > 0 || p->state == ZOMBIE)) {
+          trace_pid = p->pid;
+          trace_queue = p->queue_level;
+          trace_ticks = p->quantum_ticks;
+          trace_state = p->state;
+        }
+#endif
       }
       release(&p->lock);
+#ifdef MLFQ_QUANTUM_TRACE
+      if (trace_pid) {
+        char *event = trace_state == ZOMBIE ? "exit" :
+                      trace_state == SLEEPING ? "sleep" :
+                      trace_ticks >= RR_QUANTUM ? "expire" : "early-yield";
+        printk("quantum: cpu=%d pid=%d q=%d ticks=%u limit=%u event=%s\n",
+               cpuid(), trace_pid, trace_queue, trace_ticks, (uint)RR_QUANTUM,
+               event);
+      }
+#endif
     }
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
@@ -579,6 +609,28 @@ sched(void)
   intena = mycpu()->intena;
   swtch(&p->context, &mycpu()->context);
   mycpu()->intena = intena;
+}
+
+// Called once per timer interrupt by either usertrap or kerneltrap, not both.
+// Return whether the caller should yield, with no process lock held.
+int
+quantum_tick(void)
+{
+#ifdef SCHEDULER_MLFQ
+  struct proc *p = myproc();
+  int preempt = 1;
+
+  acquire(&p->lock);
+  if (p->queue_level == MLFQ_Q1) {
+    p->quantum_ticks++;
+    preempt = p->quantum_ticks >= RR_QUANTUM;
+  }
+  release(&p->lock);
+  return preempt;
+#else
+  // Preserve the original RR behavior, including the temporary CFS policy.
+  return 1;
+#endif
 }
 
 // Give up the CPU for one scheduling round.

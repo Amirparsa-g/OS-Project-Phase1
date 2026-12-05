@@ -39,6 +39,22 @@ sys_fork(void)
   return kfork();
 }
 
+#ifdef MLFQ_QUANTUM_TEST
+// Test builds only: opt the caller into Q1, without changing fork defaults.
+uint64
+sys_rrtest_q1(void)
+{
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  p->queue_level = MLFQ_Q1;
+  p->queue_enter_time = r_time();
+  p->waiting_ticks = 0;
+  p->quantum_ticks = 0;
+  release(&p->lock);
+  return 0;
+}
+#endif
+
 uint64
 sys_wait(void)
 {

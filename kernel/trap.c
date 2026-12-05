@@ -78,11 +78,14 @@ usertrap(void)
     setkilled(p);
   }
 
+  // Account before a pending kill can exit; nested kernel timers are counted
+  // by kerneltrap instead, since which_dev is zero on the outer syscall path.
+  int timer_yield = which_dev == 2 && quantum_tick();
+
   if (killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  if (timer_yield)
     yield();
 
   prepare_return();
@@ -154,7 +157,7 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  if (which_dev == 2 && myproc() != 0 && quantum_tick())
     yield();
 
   // the yield() may have caused some traps to occur,

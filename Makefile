@@ -1,14 +1,34 @@
 K=kernel
 U=user
 
-# Run make clean when changing SCHEDULER so kernel and user flags agree.
-# MLFQ and CFS are infrastructure placeholders: both still execute RR logic.
+# Run make clean when changing scheduler, quantum, or debug build options.
+# MLFQ has Q1 quantum enforcement only; selection and CFS still use RR logic.
 SCHEDULER ?= RR
 ifneq ($(words $(SCHEDULER)),1)
 $(error SCHEDULER must be exactly one of RR, MLFQ, or CFS)
 endif
 ifeq ($(filter RR MLFQ CFS,$(SCHEDULER)),)
 $(error Unsupported SCHEDULER '$(SCHEDULER)'; choose RR, MLFQ, or CFS)
+endif
+
+# Temporary self-promotion syscall and completed-turn tracing, disabled normally.
+MLFQ_QUANTUM_TEST ?= 0
+MLFQ_QUANTUM_TRACE ?= 0
+ifneq ($(MLFQ_QUANTUM_TEST),0)
+ifneq ($(MLFQ_QUANTUM_TEST),1)
+$(error MLFQ_QUANTUM_TEST must be 0 or 1)
+endif
+ifneq ($(SCHEDULER),MLFQ)
+$(error MLFQ_QUANTUM_TEST requires SCHEDULER=MLFQ)
+endif
+endif
+ifneq ($(MLFQ_QUANTUM_TRACE),0)
+ifneq ($(MLFQ_QUANTUM_TRACE),1)
+$(error MLFQ_QUANTUM_TRACE must be 0 or 1)
+endif
+ifneq ($(SCHEDULER),MLFQ)
+$(error MLFQ_QUANTUM_TRACE requires SCHEDULER=MLFQ)
+endif
 endif
 
 OBJS = \
@@ -76,6 +96,15 @@ DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
 CFLAGS += -DSCHEDULER_$(SCHEDULER)
+ifdef RR_QUANTUM
+CFLAGS += -DRR_QUANTUM=$(RR_QUANTUM)
+endif
+ifeq ($(MLFQ_QUANTUM_TEST),1)
+CFLAGS += -DMLFQ_QUANTUM_TEST
+endif
+ifeq ($(MLFQ_QUANTUM_TRACE),1)
+CFLAGS += -DMLFQ_QUANTUM_TRACE
+endif
 CFLAGS += -march=rv64gc
 CFLAGS += -std=gnu99
 CFLAGS += -MD
@@ -154,6 +183,7 @@ UPROGS=\
 	$U/_mkdir\
 	$U/_ps\
 	$U/_rm\
+	$U/_rrtest\
 	$U/_sh\
 	$U/_stressfs\
 	$U/_usertests\

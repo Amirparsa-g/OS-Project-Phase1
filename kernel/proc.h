@@ -97,7 +97,7 @@ struct proc {
   uint waiting_ticks;   // RUNNABLE ticks; accounting is deferred
   int burst_time;
   int confidence;       // 0..100
-  uint quantum_ticks;   // current quantum usage; accounting is deferred
+  uint quantum_ticks;   // Q1 timer interrupts in the current MLFQ turn
   int shell_candidate; // init child awaiting its first successful exec
 
   // wait_lock must be held when using this:

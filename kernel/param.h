@@ -13,12 +13,19 @@
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
 
-// MLFQ infrastructure; scheduling policies and accounting are not active yet.
+// MLFQ Q1 quantum is active; queue selection and aging remain deferred.
 #define MLFQ_Q1             1         // highest priority, Round Robin
 #define MLFQ_Q2             2         // intermediate priority, approximate SJF
 #define MLFQ_Q3             3         // lowest priority, non-preemptive FCFS
 #ifndef RR_QUANTUM
-#define RR_QUANTUM          5         // clock ticks; future Q1 quantum
+#define RR_QUANTUM          5         // timer interrupts per Q1 scheduling turn
+#endif
+#if RR_QUANTUM <= 0 || RR_QUANTUM > 0xffffffffU
+#error RR_QUANTUM must be positive and fit in quantum_ticks
+#endif
+#if (defined(MLFQ_QUANTUM_TEST) || defined(MLFQ_QUANTUM_TRACE)) && \
+    !defined(SCHEDULER_MLFQ)
+#error Quantum test and trace options require SCHEDULER_MLFQ
 #endif
 #define AGING_THRESHOLD     800       // RUNNABLE waiting ticks per promotion
 #define DEFAULT_BURST_TIME  2
