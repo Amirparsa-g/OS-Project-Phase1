@@ -130,6 +130,15 @@ kexec(char *path, char **argv)
   // Commit to the user image, publishing name and size together for getprocs.
   oldpagetable = p->pagetable;
   acquire(&p->lock);
+  // Only init's child executing sh for its first image gets the Q1 exception.
+  // Consume the marker on any successful exec; later execs preserve priority.
+  if (p->shell_candidate && strncmp(last, "sh", 3) == 0) {
+    p->queue_level = MLFQ_Q1;
+    p->queue_enter_time = r_time();
+    p->waiting_ticks = 0;
+    p->quantum_ticks = 0;
+  }
+  p->shell_candidate = 0;
   safestrcpy(p->name, last, sizeof(p->name));
   p->pagetable = pagetable;
   p->sz = sz;

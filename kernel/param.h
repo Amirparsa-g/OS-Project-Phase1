@@ -12,3 +12,14 @@
 #define FSSIZE      2000              // size of file system in blocks
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
+
+// MLFQ infrastructure; scheduling policies and accounting are not active yet.
+#define MLFQ_Q1             1         // highest priority, Round Robin
+#define MLFQ_Q2             2         // intermediate priority, approximate SJF
+#define MLFQ_Q3             3         // lowest priority, non-preemptive FCFS
+#ifndef RR_QUANTUM
+#define RR_QUANTUM          5         // clock ticks; future Q1 quantum
+#endif
+#define AGING_THRESHOLD     800       // RUNNABLE waiting ticks per promotion
+#define DEFAULT_BURST_TIME  2
+#define DEFAULT_CONFIDENCE  50        // permitted confidence range: 0..100

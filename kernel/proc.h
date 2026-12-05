@@ -89,6 +89,17 @@ struct proc {
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
 
+  // Scheduler infrastructure, also protected by p->lock.
+  int queue_level;
+  // Latest RUNNABLE enqueue (or queue change), in r_time() units, not ticks.
+  // Zero until first enqueue. Reading the hardware clock needs no tickslock.
+  uint64 queue_enter_time;
+  uint waiting_ticks;   // RUNNABLE ticks; accounting is deferred
+  int burst_time;
+  int confidence;       // 0..100
+  uint quantum_ticks;   // current quantum usage; accounting is deferred
+  int shell_candidate; // init child awaiting its first successful exec
+
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
 

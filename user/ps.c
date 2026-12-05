@@ -28,10 +28,19 @@ main(void)
     exit(1);
   }
 
+#ifdef SCHEDULER_MLFQ
+  printf("PID    PPID    STATE    SIZE    NAME    QUEUE    WAIT    BURST    CONF\n");
+#else
   printf("PID    PPID    STATE    SIZE    NAME\n");
+#endif
   for (int i = 0; i < n; i++) {
-    printf("%d    %d    %s    %lu    %s\n", procs[i].pid, procs[i].ppid,
+    printf("%d    %d    %s    %lu    %s", procs[i].pid, procs[i].ppid,
            statename(procs[i].state), procs[i].sz, procs[i].name);
+#ifdef SCHEDULER_MLFQ
+    printf("    %d    %u    %d    %d", procs[i].queue_level,
+           procs[i].waiting_ticks, procs[i].burst_time, procs[i].confidence);
+#endif
+    printf("\n");
   }
   exit(0);
 }

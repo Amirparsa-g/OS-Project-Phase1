@@ -1,6 +1,16 @@
 K=kernel
 U=user
 
+# Run make clean when changing SCHEDULER so kernel and user flags agree.
+# MLFQ and CFS are infrastructure placeholders: both still execute RR logic.
+SCHEDULER ?= RR
+ifneq ($(words $(SCHEDULER)),1)
+$(error SCHEDULER must be exactly one of RR, MLFQ, or CFS)
+endif
+ifeq ($(filter RR MLFQ CFS,$(SCHEDULER)),)
+$(error Unsupported SCHEDULER '$(SCHEDULER)'; choose RR, MLFQ, or CFS)
+endif
+
 OBJS = \
   $K/entry.o \
   $K/start.o \
@@ -65,6 +75,7 @@ DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
+CFLAGS += -DSCHEDULER_$(SCHEDULER)
 CFLAGS += -march=rv64gc
 CFLAGS += -std=gnu99
 CFLAGS += -MD

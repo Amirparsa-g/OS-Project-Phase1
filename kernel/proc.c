@@ -9,6 +9,8 @@
 
 _Static_assert(NPROC * sizeof(struct pinfo) <= PGSIZE,
                "pinfo snapshot exceeds one page");
+_Static_assert(DEFAULT_CONFIDENCE >= 0 && DEFAULT_CONFIDENCE <= 100,
+               "default confidence must be in 0..100");
 
 struct cpu cpus[NCPU];
 
@@ -128,6 +130,14 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  // Every allocation starts fresh; children never inherit scheduler metadata.
+  p->queue_level = MLFQ_Q3;
+  p->queue_enter_time = 0;
+  p->waiting_ticks = 0;
+  p->burst_time = DEFAULT_BURST_TIME;
+  p->confidence = DEFAULT_CONFIDENCE;
+  p->quantum_ticks = 0;
+  p->shell_candidate = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -171,6 +181,13 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->queue_level = 0;
+  p->queue_enter_time = 0;
+  p->waiting_ticks = 0;
+  p->burst_time = 0;
+  p->confidence = 0;
+  p->quantum_ticks = 0;
+  p->shell_candidate = 0;
   p->state = UNUSED;
 }
 
@@ -229,6 +246,8 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  p->queue_level = MLFQ_Q1;
+  p->queue_enter_time = r_time();
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -292,6 +311,10 @@ kgetprocs(uint64 addr, int max)
       info[n].state = p->state;
       info[n].sz = p->sz;
       safestrcpy(info[n].name, p->name, sizeof(info[n].name));
+      info[n].queue_level = p->queue_level;
+      info[n].waiting_ticks = p->waiting_ticks;
+      info[n].burst_time = p->burst_time;
+      info[n].confidence = p->confidence;
       n++;
     }
     release(&p->lock);
@@ -346,6 +369,9 @@ kfork(void)
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
+  // init forks the real shell. Do not infer this from a mutable parent later.
+  np->shell_candidate = (p == initproc);
+
   pid = np->pid;
 
   release(&np->lock);
@@ -355,6 +381,7 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+  np->queue_enter_time = r_time();
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -475,6 +502,7 @@ kwait(uint64 addr)
   }
 }
 
+// RR remains the scheduler in every build, including MLFQ/CFS placeholders.
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -559,6 +587,7 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
+  p->queue_enter_time = r_time();
   p->state = RUNNABLE;
   sched();
   release(&p->lock);
@@ -644,6 +673,7 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
+        p->queue_enter_time = r_time();
         p->state = RUNNABLE;
       }
     }
@@ -668,6 +698,7 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+        p->queue_enter_time = r_time();
         p->state = RUNNABLE;
       }
       release(&p->lock);
