@@ -30,3 +30,6 @@
 #ifdef MLFQ_SJF_TEST
 #define SYS_sjfdiag 25
 #endif
+#ifdef MLFQ_AGING_TEST
+#define SYS_mlfqdiag 26
+#endif

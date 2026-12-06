@@ -45,12 +45,11 @@ uint64
 sys_rrtest_q1(void)
 {
   struct proc *p = myproc();
+  mlfq_lock();
   acquire(&p->lock);
-  p->queue_level = MLFQ_Q1;
-  p->queue_enter_time = r_time();
-  p->waiting_ticks = 0;
-  p->quantum_ticks = 0;
+  mlfq_set_queue(p, MLFQ_Q1);
   release(&p->lock);
+  mlfq_unlock();
   return 0;
 }
 #endif
@@ -65,6 +64,19 @@ sys_sjfdiag(void)
   argaddr(1, &arg);
   argint(2, &value);
   return sjf_diagnostic(op, arg, value);
+}
+#endif
+
+#ifdef MLFQ_AGING_TEST
+uint64
+sys_mlfqdiag(void)
+{
+  int op, value;
+  uint64 arg;
+  argint(0, &op);
+  argaddr(1, &arg);
+  argint(2, &value);
+  return mlfq_diagnostic(op, arg, value);
 }
 #endif
 

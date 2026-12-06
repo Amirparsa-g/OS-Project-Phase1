@@ -29,6 +29,9 @@ int rrtest_q1(void);
 #ifdef MLFQ_SJF_TEST
 int sjfdiag(int, uint64, int);
 #endif
+#ifdef MLFQ_AGING_TEST
+int mlfqdiag(int, uint64, int);
+#endif
 char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);

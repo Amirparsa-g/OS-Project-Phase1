@@ -6,6 +6,9 @@
 #include "proc.h"
 #include "defs.h"
 #include "pinfo.h"
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+#include "mlfqdiag.h"
+#endif
 #ifdef MLFQ_SJF_TEST
 #include "sjfdiag.h"
 #endif
@@ -37,11 +40,34 @@ extern char trampoline[]; // trampoline.S
 struct spinlock wait_lock;
 
 #ifdef SCHEDULER_MLFQ
-// Selection -> one p->lock. No other path takes this lock, and it is never
-// held across swtch, allocation, console output, or a tickslock acquisition.
+// tickslock/wait_lock/device lock -> selection -> one p->lock. Publication of
+// RUNNABLE and queue changes is serialized with selection. Never acquire this
+// lock while holding p->lock, or hold it across swtch/printing/allocation.
 static struct spinlock mlfq_select_lock;
-static int next_queue = MLFQ_Q1;
-static int rr_next[2];
+static uint64 ready_counter;
+static uint mlfq_ticks; // CPU 0's global ticks mirrored under selection lock
+#ifdef MLFQ_AGING_TEST
+static uint online_cpus;
+#endif
+
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+static uint64 mlfq_decision, mlfq_event_id;
+static void mlfq_event_locked(struct mlfq_event*);
+static void mlfq_end(struct mlfq_event*);
+#endif
+#ifdef MLFQ_AGING_TEST
+#define MLFQ_HISTORY 128
+static struct mlfq_event mlfq_history[MLFQ_HISTORY];
+static uint history_start, history_count;
+static uint64 history_dropped;
+#endif
+#ifdef MLFQ_AGING_TRACE
+#define MLFQ_TRACE_SIZE 64
+static struct mlfq_event aging_trace[MLFQ_TRACE_SIZE];
+static uint trace_start, trace_count, trace_dropped;
+static uint dispatch_traces, promotion_traces;
+static void mlfq_trace_drain(void);
+#endif
 
 // Shared snapshots and LCG state are used only with mlfq_select_lock held.
 // Keep NPROC-sized storage off the one-page kernel stack.
@@ -76,6 +102,47 @@ static struct sjf_trace {
 static uint64 sjf_round;
 static int sjf_trace_records;
 #endif
+#endif
+
+#ifdef SCHEDULER_MLFQ
+void
+mlfq_lock(void)
+{
+  acquire(&mlfq_select_lock);
+}
+
+void
+mlfq_unlock(void)
+{
+  release(&mlfq_select_lock);
+}
+
+// Caller holds selection and p->lock. Serial-number ordering remains valid
+// across uint64 wrap provided fewer than 2^63 admissions separate live tickets.
+static void
+mlfq_admit(struct proc *p)
+{
+  p->queue_enter_time = r_time();
+  p->ready_order = ++ready_counter;
+  p->waiting_ticks = 0;
+  p->wait_stamp = p->wait_begin = mlfq_ticks;
+}
+
+void
+mlfq_set_queue(struct proc *p, int queue)
+{
+  p->queue_level = queue;
+  mlfq_admit(p);
+  p->quantum_ticks = 0;
+}
+
+static void
+mlfq_ready(struct proc *p)
+{
+  mlfq_admit(p);
+  p->state = RUNNABLE;
+  // Retain the completed turn's quantum counter until runproc records it.
+}
 #endif
 
 // Allocate a page for each process's kernel stack.
@@ -185,6 +252,8 @@ found:
   // Every allocation starts fresh; children never inherit scheduler metadata.
   p->queue_level = MLFQ_Q3;
   p->queue_enter_time = 0;
+  p->ready_order = 0;
+  p->wait_stamp = p->wait_begin = 0;
   p->waiting_ticks = 0;
   p->burst_time = DEFAULT_BURST_TIME;
   p->confidence = DEFAULT_CONFIDENCE;
@@ -193,6 +262,13 @@ found:
   p->fcfs_ticks = 0;
 #endif
   p->shell_candidate = 0;
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+  p->dispatch_id = 0;
+#endif
+#ifdef MLFQ_AGING_TEST
+  p->test_active = p->test_tag = 0;
+  memset(&p->test_stats, 0, sizeof(p->test_stats));
+#endif
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -238,6 +314,8 @@ freeproc(struct proc *p)
   p->xstate = 0;
   p->queue_level = 0;
   p->queue_enter_time = 0;
+  p->ready_order = 0;
+  p->wait_stamp = p->wait_begin = 0;
   p->waiting_ticks = 0;
   p->burst_time = 0;
   p->confidence = 0;
@@ -246,6 +324,13 @@ freeproc(struct proc *p)
   p->fcfs_ticks = 0;
 #endif
   p->shell_candidate = 0;
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+  p->dispatch_id = 0;
+#endif
+#ifdef MLFQ_AGING_TEST
+  p->test_active = p->test_tag = 0;
+  memset(&p->test_stats, 0, sizeof(p->test_stats));
+#endif
   p->state = UNUSED;
 }
 
@@ -305,8 +390,16 @@ userinit(void)
   p->cwd = namei("/");
 
   p->queue_level = MLFQ_Q1;
+#ifdef SCHEDULER_MLFQ
+  release(&p->lock);
+  mlfq_lock();
+  acquire(&p->lock);
+  mlfq_ready(p);
+  mlfq_unlock();
+#else
   p->queue_enter_time = r_time();
   p->state = RUNNABLE;
+#endif
 
   release(&p->lock);
 }
@@ -438,9 +531,17 @@ kfork(void)
   np->parent = p;
   release(&wait_lock);
 
+#ifdef SCHEDULER_MLFQ
+  mlfq_lock();
+#endif
   acquire(&np->lock);
+#ifdef SCHEDULER_MLFQ
+  mlfq_ready(np);
+  mlfq_unlock();
+#else
   np->queue_enter_time = r_time();
   np->state = RUNNABLE;
+#endif
   release(&np->lock);
 
   return pid;
@@ -561,6 +662,214 @@ kwait(uint64 addr)
 }
 
 #ifdef SCHEDULER_MLFQ
+static uint
+satadd(uint a, uint b)
+{
+  return b > ~0U - a ? ~0U : a + b;
+}
+
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+// Every record is a copy: readers/printing never dereference an unlocked proc.
+static void
+mlfq_event_locked(struct mlfq_event *e)
+{
+  e->id = ++mlfq_event_id;
+  if (e->decision == 0)
+    e->decision = mlfq_decision;
+  e->tick = mlfq_ticks;
+  e->cpu = cpuid();
+#ifdef MLFQ_AGING_TEST
+  if (e->tag >= 0) {
+    if (history_count == MLFQ_HISTORY) {
+      history_dropped = mlfq_history[history_start].id;
+      history_start = (history_start + 1) % MLFQ_HISTORY;
+      history_count--;
+    }
+    mlfq_history[(history_start + history_count++) % MLFQ_HISTORY] = *e;
+  }
+#endif
+#ifdef MLFQ_AGING_TRACE
+  int visible = 1;
+#ifdef MLFQ_AGING_TEST
+  visible = e->tag > 0;
+#endif
+  int emit = 0;
+  if (e->type == MLFQ_PROMOTE && promotion_traces < 128) {
+    promotion_traces++;
+    emit = 1;
+  } else if (visible && e->type == MLFQ_DISPATCH && dispatch_traces < 32) {
+    dispatch_traces++;
+    emit = 1;
+  }
+  if (emit) {
+    if (trace_count == MLFQ_TRACE_SIZE) {
+      trace_start = (trace_start + 1) % MLFQ_TRACE_SIZE;
+      trace_count--;
+      trace_dropped = satadd(trace_dropped, 1);
+    }
+    aging_trace[(trace_start + trace_count++) % MLFQ_TRACE_SIZE] = *e;
+  }
+#endif
+}
+
+static void
+mlfq_end(struct mlfq_event *e)
+{
+  mlfq_lock();
+  mlfq_event_locked(e);
+  mlfq_unlock();
+}
+#endif
+
+#ifdef MLFQ_AGING_TRACE
+static void
+mlfq_trace_drain(void)
+{
+  static int dispatch_notice, promotion_notice;
+  for (int i = 0; i < 8; i++) {
+    struct mlfq_event e;
+    mlfq_lock();
+    uint dropped = trace_dropped;
+    trace_dropped = 0;
+    int have = trace_count > 0;
+    if (have) {
+      e = aging_trace[trace_start];
+      trace_start = (trace_start + 1) % MLFQ_TRACE_SIZE;
+      trace_count--;
+    }
+    int dn = dispatch_traces == 32 && !dispatch_notice;
+    int pn = promotion_traces == 128 && !promotion_notice;
+    dispatch_notice |= dn;
+    promotion_notice |= pn;
+    mlfq_unlock();
+    if (dropped)
+      printk("aging: trace ring dropped %u records\n", dropped);
+    if (dn)
+      printk("aging: dispatch trace cap 32 reached; promotion tracing continues\n");
+    if (pn)
+      printk("aging: promotion trace cap 128 reached\n");
+    if (!have)
+      break;
+    printk("aging: id=%lu decision=%lu cpu=%d pid=%d tick=%u event=%s from=%d q=%d wait=%u reset=%u order=%lu entry=%lu ready=%u\n",
+           e.id, e.decision, e.cpu, e.pid, e.tick,
+           e.type == MLFQ_PROMOTE ? "promote" : "dispatch", e.previous, e.queue,
+           e.waited, e.type == MLFQ_PROMOTE ? e.ticks : 0, e.order, e.entry,
+           e.ready_queues);
+  }
+}
+#endif
+
+// CPU 0 calls once per global tick, with tickslock held, before tick wakeups.
+// The mirrored tick avoids p->lock -> tickslock inversion on enqueue/dispatch.
+void
+mlfq_clock(uint now)
+{
+  mlfq_lock();
+  mlfq_ticks = now;
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+#ifdef MLFQ_AGING_TEST
+    if (p->test_active) {
+      struct mlfq_stats *s = &p->test_stats;
+      if (p->state == RUNNING) {
+        s->running_ticks = satadd(s->running_ticks, 1);
+        if (p->waiting_ticks > s->running_wait_max)
+          s->running_wait_max = p->waiting_ticks;
+      } else if (p->state == SLEEPING) {
+        s->sleeping_ticks = satadd(s->sleeping_ticks, 1);
+        if (p->waiting_ticks > s->sleeping_wait_max)
+          s->sleeping_wait_max = p->waiting_ticks;
+      }
+    }
+#endif
+    if (p->state == RUNNABLE) {
+      // Unsigned subtraction handles wrap; admission stamps the current epoch,
+      // so no waiting interval from an earlier sleep/run state is inherited.
+      p->waiting_ticks = satadd(p->waiting_ticks, now - p->wait_stamp);
+      p->wait_stamp = now;
+      if (p->queue_level > MLFQ_Q1 && p->waiting_ticks >= AGING_THRESHOLD) {
+        int previous = p->queue_level;
+        uint waited = p->waiting_ticks;
+#ifdef MLFQ_AGING_TEST
+        uint start = p->wait_begin;
+        uint64 old_entry = p->queue_enter_time;
+#endif
+        mlfq_set_queue(p, previous - 1);
+#ifdef MLFQ_AGING_TEST
+        if (p->test_active) {
+          uint i = p->test_stats.promotions;
+          if (i < 2) {
+            struct mlfq_promotion *r = &p->test_stats.promotion[i];
+            r->tick = now;
+            r->start = start;
+            r->waited = waited;
+            r->reset = p->waiting_ticks;
+            r->quantum = p->quantum_ticks;
+            r->previous = previous;
+            r->queue = p->queue_level;
+            r->old_entry = old_entry;
+            r->entry = p->queue_enter_time;
+            r->order = p->ready_order;
+          }
+          p->test_stats.promotions = satadd(i, 1);
+        }
+#endif
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+        struct mlfq_event e;
+        memset(&e, 0, sizeof(e));
+        e.type = MLFQ_PROMOTE;
+        e.pid = p->pid;
+        e.previous = previous;
+        e.queue = p->queue_level;
+        e.waited = waited;
+        e.ticks = p->waiting_ticks;
+        e.order = p->ready_order;
+        e.entry = p->queue_enter_time;
+        e.tag = -1;
+#ifdef MLFQ_AGING_TEST
+        if (p->test_active)
+          e.tag = p->test_tag;
+#endif
+        mlfq_event_locked(&e);
+#else
+        (void)waited;
+#endif
+        // One level only: the new queue starts a fresh waiting interval.
+      }
+    }
+    release(&p->lock);
+  }
+  mlfq_unlock();
+}
+
+// FIFO over live admission tickets, not process-table slots or creation PIDs.
+static struct proc *
+q1_pick(void)
+{
+  struct proc *best = 0;
+  uint64 order = 0;
+  int pid = 0;
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue_level == MLFQ_Q1 &&
+        (!best || ((p->ready_order - order) >> 63) ||
+         (p->ready_order == order && p->pid < pid))) {
+      best = p;
+      order = p->ready_order;
+      pid = p->pid;
+    }
+    release(&p->lock);
+  }
+  if (best) {
+    acquire(&best->lock);
+    if (best->state == RUNNABLE && best->queue_level == MLFQ_Q1 &&
+        best->pid == pid && best->ready_order == order)
+      return best;
+    release(&best->lock);
+  }
+  return 0;
+}
+
 // Full-period uint32 LCG: c is odd and a-1 is divisible by 4, so the state
 // period modulo 2^32 is 2^32. Unsigned arithmetic supplies the modulus.
 // %100 is assignment-mandated; it has slight bias and correlated low bits.
@@ -698,14 +1007,13 @@ sjf_diagnostic(int op, uint64 arg, int value)
     if (arg == 0 || arg > 0x7fffffffU || value < 0 || value > 100)
       return -1;
     struct proc *p = myproc();
+    mlfq_lock();
     acquire(&p->lock);
     p->burst_time = arg;
     p->confidence = value;
-    p->queue_level = MLFQ_Q2;
-    p->queue_enter_time = r_time();
-    p->waiting_ticks = 0;
-    p->quantum_ticks = 0;
+    mlfq_set_queue(p, MLFQ_Q2);
     release(&p->lock);
+    mlfq_unlock();
     return 0;
   }
   if ((op == SJF_SEED && (arg > 0xffffffffU || value != 0)) ||
@@ -740,6 +1048,111 @@ sjf_diagnostic(int op, uint64 arg, int value)
       result = sjf_observed.dispatches;
   }
   release(&mlfq_select_lock);
+  return result;
+}
+#endif
+
+#ifdef MLFQ_AGING_TEST
+_Static_assert(sizeof(struct mlfq_info) <= PGSIZE, "diagnostic info page");
+_Static_assert(MLFQ_LOG_BATCH * sizeof(struct mlfq_event) <= PGSIZE,
+               "diagnostic log page");
+
+int
+mlfq_diagnostic(int op, uint64 arg, int value)
+{
+  struct proc *caller = myproc();
+  if (op == MLFQ_CONFIG || op == MLFQ_PARAMS) {
+    if ((op == MLFQ_CONFIG && (arg < MLFQ_Q1 || arg > MLFQ_Q3 ||
+                              value < 0 || value > NPROC)) ||
+        (op == MLFQ_PARAMS && (arg == 0 || arg > 0x7fffffffU ||
+                              value < 0 || value > 100)))
+      return -1;
+    mlfq_lock();
+    acquire(&caller->lock);
+    if (op == MLFQ_CONFIG) {
+      mlfq_set_queue(caller, arg);
+      caller->test_active = 1;
+      caller->test_tag = value;
+      memset(&caller->test_stats, 0, sizeof(caller->test_stats));
+    } else {
+      caller->burst_time = arg;
+      caller->confidence = value;
+    }
+    release(&caller->lock);
+    mlfq_unlock();
+    return 0;
+  }
+  if (op == MLFQ_CLEAR || op == MLFQ_CPUS) {
+    if (arg || value)
+      return -1;
+    int result = -1;
+    mlfq_lock();
+    if (op == MLFQ_CLEAR && mlfq_event_id <= 0x7fffffffU) {
+      history_start = history_count = 0;
+      history_dropped = mlfq_event_id;
+      result = mlfq_event_id;
+    } else if (op == MLFQ_CPUS) {
+      result = 0;
+      for (uint bits = online_cpus; bits; bits >>= 1)
+        result += bits & 1;
+    }
+    mlfq_unlock();
+    return result;
+  }
+  if ((op != MLFQ_INFO && op != MLFQ_LOG) || arg == 0 ||
+      (op == MLFQ_INFO ? value <= 0 : value < 0))
+    return -1;
+
+  char *page = kalloc(); // no process/selection lock during allocation/copyout
+  if (!page)
+    return -1;
+  memset(page, 0, PGSIZE);
+  int result = -1;
+  uint64 len = 0;
+  mlfq_lock();
+  if (op == MLFQ_INFO) {
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state != UNUSED && p->pid == value) {
+        struct mlfq_info *s = (struct mlfq_info *)page;
+        s->pid = p->pid;
+        s->state = p->state;
+        s->queue = p->queue_level;
+        s->burst = p->burst_time;
+        s->confidence = p->confidence;
+        s->tag = p->test_active ? p->test_tag : -1;
+        s->tick = mlfq_ticks;
+        s->waiting = p->waiting_ticks;
+        s->wait_begin = p->wait_begin;
+        s->quantum = p->quantum_ticks;
+        s->order = p->ready_order;
+        s->entry = p->queue_enter_time;
+        s->decision = p->dispatch_id;
+        s->stats = p->test_stats;
+        len = sizeof(*s);
+        result = 0;
+        release(&p->lock);
+        break;
+      }
+      release(&p->lock);
+    }
+  } else if ((uint64)value < history_dropped) {
+    result = -2;
+  } else {
+    struct mlfq_event *out = (struct mlfq_event *)page;
+    result = 0;
+    for (uint i = 0; i < history_count && result < MLFQ_LOG_BATCH; i++) {
+      struct mlfq_event *e = &mlfq_history[(history_start + i) % MLFQ_HISTORY];
+      if (e->id > (uint)value)
+        out[result++] = *e;
+    }
+    len = result * sizeof(*out);
+  }
+  mlfq_unlock();
+  if (result >= 0 && (arg > caller->sz || len > caller->sz - arg ||
+      copyout(caller->pagetable, caller->sz, arg, page, len) < 0))
+    result = -1;
+  kfree(page);
   return result;
 }
 #endif
@@ -801,8 +1214,8 @@ fcfs_pick(void)
   return 0;
 }
 
-// Temporary policy: rotate Q1/Q2/Q3 classes, skipping empty classes. Q1 uses
-// its RR cursor, Q2 uses probabilistic SJF, Q3 uses FCFS. Strict priority later.
+// Publication, promotion, snapshot, and claim share one linearization lock.
+// An already-running lower queue is not asynchronously preempted.
 static struct proc *
 mlfq_pick(void)
 {
@@ -810,34 +1223,65 @@ mlfq_pick(void)
 #ifdef MLFQ_SJF_TRACE
   sjf_traces[cpuid()].active = 0;
 #endif
-  for (int offset = 0; offset < 3; offset++) {
-    int queue = (next_queue - 1 + offset) % 3 + 1;
-    struct proc *chosen = 0;
-    if (queue == MLFQ_Q3) {
-      chosen = fcfs_pick();
-    } else if (queue == MLFQ_Q2) {
-      chosen = sjf_pick();
-    } else {
-      int cursor = rr_next[queue - MLFQ_Q1];
-      for (int i = 0; i < NPROC; i++) {
-        int slot = (cursor + i) % NPROC;
-        struct proc *p = &proc[slot];
-        acquire(&p->lock);
-        if (p->state == RUNNABLE && p->queue_level == queue) {
-          chosen = p;
-          rr_next[queue - MLFQ_Q1] = (slot + 1) % NPROC;
-          break;
-        }
-        release(&p->lock);
-      }
+  uint ready = 0;
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+  uint64 eligible = 0;
+#endif
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE) {
+      ready |= 1U << (p->queue_level - 1);
+#ifdef MLFQ_AGING_TEST
+      if (p->queue_level == MLFQ_Q1 && p->test_active && p->test_tag > 0)
+        eligible |= 1ULL << (p->test_tag - 1);
+#endif
     }
-    if (chosen) {
-      // Claim before another CPU can select. Retain p->lock for swtch handoff.
-      chosen->state = RUNNING;
-      next_queue = queue % 3 + 1;
-      release(&mlfq_select_lock);
-      return chosen;
+    release(&p->lock);
+  }
+  struct proc *chosen = 0;
+  if (ready & 1)
+    chosen = q1_pick();
+  else if (ready & 2)
+    chosen = sjf_pick();
+  else if (ready & 4)
+    chosen = fcfs_pick();
+  // If revalidation fails, retry the whole decision later, never a lower queue.
+  if (chosen) {
+#ifdef MLFQ_AGING_TEST
+    if (chosen->test_active) {
+      struct mlfq_stats *s = &chosen->test_stats;
+      s->dispatch_wait_before = chosen->waiting_ticks;
+      s->dispatches[chosen->queue_level - 1] =
+        satadd(s->dispatches[chosen->queue_level - 1], 1);
     }
+#endif
+    chosen->waiting_ticks = 0;
+    chosen->wait_stamp = chosen->wait_begin = mlfq_ticks;
+    chosen->state = RUNNING;
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+    chosen->dispatch_id = ++mlfq_decision;
+    struct mlfq_event e;
+    memset(&e, 0, sizeof(e));
+    e.type = MLFQ_DISPATCH;
+    e.decision = chosen->dispatch_id;
+    e.pid = chosen->pid;
+    e.previous = e.queue = chosen->queue_level;
+    e.order = chosen->ready_order;
+    e.entry = chosen->queue_enter_time;
+    e.ready_queues = ready;
+    e.eligible = eligible;
+    e.tag = -1;
+#ifdef MLFQ_AGING_TEST
+    if (chosen->test_active) {
+      e.tag = chosen->test_tag;
+      e.waited = chosen->test_stats.dispatch_wait_before;
+      chosen->test_stats.dispatch_wait_after = chosen->waiting_ticks;
+    }
+#endif
+    mlfq_event_locked(&e);
+#endif
+    release(&mlfq_select_lock);
+    return chosen;
   }
   release(&mlfq_select_lock);
   return 0;
@@ -849,6 +1293,14 @@ mlfq_pick(void)
 static void
 runproc(struct proc *p, struct cpu *c)
 {
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+  uint64 turn_order = p->ready_order;
+  int turn_tag = -1;
+#ifdef MLFQ_AGING_TEST
+  if (p->test_active)
+    turn_tag = p->test_tag;
+#endif
+#endif
 #ifdef MLFQ_FCFS_TRACE
   int fcfs = p->queue_level == MLFQ_Q3;
   int fcfs_pid = p->pid;
@@ -875,7 +1327,35 @@ runproc(struct proc *p, struct cpu *c)
   enum procstate end_state = p->state;
   uint64 end = r_time();
 #endif
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+  struct mlfq_event ending;
+  memset(&ending, 0, sizeof(ending));
+  ending.type = p->state == ZOMBIE ? MLFQ_EXIT :
+                p->state == SLEEPING ? MLFQ_SLEEP :
+                p->queue_level == MLFQ_Q1 && p->quantum_ticks >= RR_QUANTUM ?
+                MLFQ_EXPIRE : MLFQ_YIELD;
+  ending.pid = p->pid;
+  ending.previous = ending.queue = p->queue_level;
+  ending.decision = p->dispatch_id;
+  ending.order = turn_order;
+  ending.entry = p->queue_enter_time;
+  ending.ticks = p->quantum_ticks;
+  ending.tag = turn_tag;
+#ifdef MLFQ_AGING_TEST
+  if (turn_tag >= 0 && ending.type == MLFQ_EXPIRE) {
+    p->test_stats.expirations = satadd(p->test_stats.expirations, 1);
+    if (ending.ticks != RR_QUANTUM)
+      p->test_stats.bad_expirations = satadd(p->test_stats.bad_expirations, 1);
+  }
+#endif
+#endif
   release(&p->lock);
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+  mlfq_end(&ending);
+#endif
+#ifdef MLFQ_AGING_TRACE
+  mlfq_trace_drain();
+#endif
 #ifdef MLFQ_SJF_TRACE
   sjf_trace_print(); // deferred until this CPU's chosen process stops
 #endif
@@ -916,6 +1396,11 @@ scheduler(void)
   struct cpu *c = mycpu();
 
   c->proc = 0;
+#ifdef MLFQ_AGING_TEST
+  mlfq_lock();
+  online_cpus |= 1U << cpuid();
+  mlfq_unlock();
+#endif
   for (;;) {
     // The most recent process to run may have had interrupts
     // turned off; enable them to avoid a deadlock if all
@@ -1011,9 +1496,17 @@ void
 yield(void)
 {
   struct proc *p = myproc();
+#ifdef SCHEDULER_MLFQ
+  mlfq_lock();
+#endif
   acquire(&p->lock);
+#ifdef SCHEDULER_MLFQ
+  mlfq_ready(p);
+  mlfq_unlock();
+#else
   p->queue_enter_time = r_time();
   p->state = RUNNABLE;
+#endif
   sched();
   release(&p->lock);
 }
@@ -1088,6 +1581,9 @@ wakeup(void *chan)
 {
   struct proc *p;
 
+#ifdef SCHEDULER_MLFQ
+  mlfq_lock();
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
     if (p->chan == chan) {
@@ -1098,12 +1594,19 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
+#ifdef SCHEDULER_MLFQ
+        mlfq_ready(p);
+#else
         p->queue_enter_time = r_time();
         p->state = RUNNABLE;
+#endif
       }
     }
     release(&p->lock);
   }
+#ifdef SCHEDULER_MLFQ
+  mlfq_unlock();
+#endif
 }
 
 // Kill the process with the given pid.
@@ -1117,20 +1620,33 @@ kkill(int pid)
   if (pid == 0)
     return -1;
 
+#ifdef SCHEDULER_MLFQ
+  mlfq_lock();
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
     if (p->pid == pid) {
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+#ifdef SCHEDULER_MLFQ
+        mlfq_ready(p);
+#else
         p->queue_enter_time = r_time();
         p->state = RUNNABLE;
+#endif
       }
       release(&p->lock);
+#ifdef SCHEDULER_MLFQ
+      mlfq_unlock();
+#endif
       return 0;
     }
     release(&p->lock);
   }
+#ifdef SCHEDULER_MLFQ
+  mlfq_unlock();
+#endif
   return -1;
 }
 

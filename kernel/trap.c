@@ -172,6 +172,10 @@ clockintr()
   if (cpuid() == 0) {
     acquire(&tickslock);
     ticks++;
+#ifdef SCHEDULER_MLFQ
+    // Age the interval that just ended before wakeup publishes new waiters.
+    mlfq_clock(ticks);
+#endif
     wakeup(&ticks);
     release(&tickslock);
   }

@@ -110,6 +110,9 @@ extern uint64 sys_rrtest_q1(void);
 #ifdef MLFQ_SJF_TEST
 extern uint64 sys_sjfdiag(void);
 #endif
+#ifdef MLFQ_AGING_TEST
+extern uint64 sys_mlfqdiag(void);
+#endif
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -143,6 +146,9 @@ static uint64 (*syscalls[])(void) = {
 #endif
 #ifdef MLFQ_SJF_TEST
   [SYS_sjfdiag] = sys_sjfdiag,
+#endif
+#ifdef MLFQ_AGING_TEST
+  [SYS_mlfqdiag] = sys_mlfqdiag,
 #endif
   // clang-format on
 };

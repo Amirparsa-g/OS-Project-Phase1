@@ -129,14 +129,21 @@ kexec(char *path, char **argv)
       last = s + 1;
   // Commit to the user image, publishing name and size together for getprocs.
   oldpagetable = p->pagetable;
+#ifdef SCHEDULER_MLFQ
+  mlfq_lock();
+#endif
   acquire(&p->lock);
   // Only init's child executing sh for its first image gets the Q1 exception.
   // Consume the marker on any successful exec; later execs preserve priority.
   if (p->shell_candidate && strncmp(last, "sh", 3) == 0) {
+#ifdef SCHEDULER_MLFQ
+    mlfq_set_queue(p, MLFQ_Q1);
+#else
     p->queue_level = MLFQ_Q1;
     p->queue_enter_time = r_time();
     p->waiting_ticks = 0;
     p->quantum_ticks = 0;
+#endif
   }
   p->shell_candidate = 0;
   safestrcpy(p->name, last, sizeof(p->name));
@@ -145,6 +152,9 @@ kexec(char *path, char **argv)
   p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
   p->trapframe->sp = sp;         // initial stack pointer
   release(&p->lock);
+#ifdef SCHEDULER_MLFQ
+  mlfq_unlock();
+#endif
   proc_freepagetable(oldpagetable, oldsz);
 
   return argc; // this ends up in a0, the first argument to main(argc, argv)

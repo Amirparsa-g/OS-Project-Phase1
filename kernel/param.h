@@ -13,7 +13,7 @@
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
 
-// Queue policies are active; strict cross-queue priority and aging are deferred.
+// Assignment-specific integrated MLFQ policies.
 #define MLFQ_Q1             1         // highest priority, Round Robin
 #define MLFQ_Q2             2         // intermediate priority, approximate SJF
 #define MLFQ_Q3             3         // lowest priority, non-preemptive FCFS
@@ -25,10 +25,14 @@
 #endif
 #if (defined(MLFQ_QUANTUM_TEST) || defined(MLFQ_QUANTUM_TRACE) || \
      defined(MLFQ_FCFS_TRACE) || defined(MLFQ_SJF_TEST) || \
-     defined(MLFQ_SJF_TRACE)) && \
+     defined(MLFQ_SJF_TRACE) || defined(MLFQ_AGING_TEST) || \
+     defined(MLFQ_AGING_TRACE)) && \
     !defined(SCHEDULER_MLFQ)
 #error MLFQ test and trace options require SCHEDULER_MLFQ
 #endif
 #define AGING_THRESHOLD     800       // RUNNABLE waiting ticks per promotion
+#if AGING_THRESHOLD <= 0
+#error AGING_THRESHOLD must be positive
+#endif
 #define DEFAULT_BURST_TIME  2
 #define DEFAULT_CONFIDENCE  50        // permitted confidence range: 0..100

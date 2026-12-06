@@ -102,6 +102,15 @@ int             kwait(uint64);
 void            wakeup(void*);
 void            yield(void);
 int             quantum_tick(void);
+#ifdef SCHEDULER_MLFQ
+void            mlfq_lock(void);
+void            mlfq_unlock(void);
+void            mlfq_set_queue(struct proc*, int);
+void            mlfq_clock(uint);
+#endif
+#ifdef MLFQ_AGING_TEST
+int             mlfq_diagnostic(int, uint64, int);
+#endif
 #ifdef MLFQ_SJF_TEST
 int             sjf_diagnostic(int, uint64, int);
 #endif

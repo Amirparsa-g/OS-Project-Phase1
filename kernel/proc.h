@@ -1,3 +1,7 @@
+#ifdef MLFQ_AGING_TEST
+#include "mlfqdiag.h"
+#endif
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -94,7 +98,10 @@ struct proc {
   // Latest RUNNABLE enqueue (or queue change), in r_time() units, not ticks.
   // Zero until first enqueue. Reading the hardware clock needs no tickslock.
   uint64 queue_enter_time;
-  uint waiting_ticks;   // RUNNABLE ticks; accounting is deferred
+  uint64 ready_order;   // FIFO admission ticket, protected by selection lock too
+  uint wait_stamp;      // last accounted global tick (not hardware time)
+  uint wait_begin;      // beginning of this uninterrupted waiting interval
+  uint waiting_ticks;   // RUNNABLE global ticks; saturates rather than wrapping
   int burst_time;
   int confidence;       // 0..100
   uint quantum_ticks;   // Q1 timer interrupts in the current MLFQ turn
@@ -102,6 +109,13 @@ struct proc {
   uint fcfs_ticks;      // delivered Q3 timer interrupts; diagnostics only
 #endif
   int shell_candidate; // init child awaiting its first successful exec
+#if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
+  uint64 dispatch_id;
+#endif
+#ifdef MLFQ_AGING_TEST
+  int test_active, test_tag;
+  struct mlfq_stats test_stats;
+#endif
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

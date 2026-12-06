@@ -8,13 +8,12 @@
 static struct pinfo procs[NPROC];
 
 static void
-worker(int reader, int writer)
+worker(int reader, int writer, int ready_reader, int ready_writer)
 {
   char byte;
   close(writer);
-  int released = read(reader, &byte, 1);
-  close(reader);
-  if (released != 0 || rrtest_q1() < 0)
+  close(ready_reader);
+  if (rrtest_q1() < 0)
     exit(1);
 
   int n = getprocs(procs, NPROC);
@@ -25,6 +24,16 @@ worker(int reader, int writer)
         in_q1 = 1;
   }
   if (!in_q1)
+    exit(1);
+  // All workers must be Q1 before release. Otherwise strict priority can let
+  // the first promoted child run repeatedly while its peers are still Q3.
+  byte = 'r';
+  if (write(ready_writer, &byte, 1) != 1)
+    exit(1);
+  close(ready_writer);
+  int released = read(reader, &byte, 1);
+  close(reader);
+  if (released != 0)
     exit(1);
 
   // uptime bounds wall time only; kernel quantum accounting uses local timers.
@@ -58,10 +67,17 @@ main(void)
   exit(1);
 #else
   int gate[2];
+  int ready[2];
   int pids[NWORKERS];
   int created = 0, failed = 0;
   if (pipe(gate) < 0) {
     fprintf(2, "rrtest: pipe failed\n");
+    exit(1);
+  }
+  if (pipe(ready) < 0) {
+    close(gate[0]);
+    close(gate[1]);
+    fprintf(2, "rrtest: readiness pipe failed\n");
     exit(1);
   }
   for (int i = 0; i < NWORKERS; i++) {
@@ -71,10 +87,19 @@ main(void)
       break;
     }
     if (pid == 0)
-      worker(gate[0], gate[1]);
+      worker(gate[0], gate[1], ready[0], ready[1]);
     pids[created++] = pid;
   }
   close(gate[0]);
+  close(ready[1]);
+  for (int i = 0; i < created; i++) {
+    char byte;
+    if (read(ready[0], &byte, 1) != 1) {
+      failed = 1;
+      break;
+    }
+  }
+  close(ready[0]);
   printf("rrtest: parent=%d quantum=%u; worker PIDs:", getpid(),
          (uint)RR_QUANTUM);
   for (int i = 0; i < created; i++)
