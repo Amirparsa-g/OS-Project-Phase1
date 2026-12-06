@@ -36,3 +36,10 @@
 #endif
 #define DEFAULT_BURST_TIME  2
 #define DEFAULT_CONFIDENCE  50        // permitted confidence range: 0..100
+
+#define CFS_VR_SCALE 1000ULL
+#define CFS_PERIOD 12U
+#define CFS_MIN_GRAN 2U
+#if defined(CFS_TRACE) && !defined(SCHEDULER_CFS)
+#error CFS_TRACE requires SCHEDULER_CFS
+#endif

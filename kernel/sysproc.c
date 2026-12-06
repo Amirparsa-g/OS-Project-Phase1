@@ -34,6 +34,27 @@ sys_getprocs(void)
 }
 
 uint64
+sys_setnice(void)
+{
+  int pid, nice;
+  argint(0, &pid);
+  argint(1, &nice);
+  return ksetnice(pid, nice);
+}
+
+#ifdef CFS_TEST
+uint64
+sys_cfsinfo(void)
+{
+  int pid;
+  uint64 addr;
+  argint(0, &pid);
+  argaddr(1, &addr);
+  return cfs_diagnostic(pid, addr);
+}
+#endif
+
+uint64
 sys_fork(void)
 {
   return kfork();

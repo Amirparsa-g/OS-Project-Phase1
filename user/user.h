@@ -23,6 +23,11 @@ int chdir(const char *);
 int dup(int);
 int getpid(void);
 int getprocs(struct pinfo *, int);
+int setnice(int, int);
+#ifdef CFS_TEST
+struct cfs_info;
+int cfsinfo(int, struct cfs_info *);
+#endif
 #ifdef MLFQ_QUANTUM_TEST
 int rrtest_q1(void);
 #endif

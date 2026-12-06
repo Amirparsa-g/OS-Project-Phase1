@@ -93,6 +93,16 @@ struct proc {
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
 
+  int nice, weight;     // setnice metadata; scheduling effect only in CFS
+  uint64 vruntime;      // scaled execution ticks (CFS_VR_SCALE)
+#ifdef SCHEDULER_CFS
+  uint cfs_slice, cfs_used, cfs_remainder;
+#endif
+#ifdef CFS_TEST
+  uint64 cfs_runtime, cfs_dispatches, cfs_expirations, cfs_bad_expirations;
+  uint64 cfs_admit_old, cfs_admit_floor, cfs_admit_result, cfs_admissions;
+#endif
+
   // Scheduler infrastructure, also protected by p->lock.
   int queue_level;
   // Latest RUNNABLE enqueue (or queue change), in r_time() units, not ticks.

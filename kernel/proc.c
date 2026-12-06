@@ -170,6 +170,9 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#ifdef SCHEDULER_CFS
+  cfs_init();
+#endif
 #ifdef SCHEDULER_MLFQ
   initlock(&mlfq_select_lock, "mlfq_select");
   // Seed once, before other CPUs enter scheduler. This is not an entropy source
@@ -249,6 +252,16 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
+#ifdef SCHEDULER_CFS
+  p->cfs_slice = p->cfs_used = p->cfs_remainder = 0;
+#endif
+#ifdef CFS_TEST
+  p->cfs_runtime = p->cfs_dispatches = p->cfs_expirations = p->cfs_bad_expirations = 0;
+  p->cfs_admit_old = p->cfs_admit_floor = p->cfs_admit_result = p->cfs_admissions = 0;
+#endif
   // Every allocation starts fresh; children never inherit scheduler metadata.
   p->queue_level = MLFQ_Q3;
   p->queue_enter_time = 0;
@@ -312,6 +325,15 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->nice = p->weight = 0;
+  p->vruntime = 0;
+#ifdef SCHEDULER_CFS
+  p->cfs_slice = p->cfs_used = p->cfs_remainder = 0;
+#endif
+#ifdef CFS_TEST
+  p->cfs_runtime = p->cfs_dispatches = p->cfs_expirations = p->cfs_bad_expirations = 0;
+  p->cfs_admit_old = p->cfs_admit_floor = p->cfs_admit_result = p->cfs_admissions = 0;
+#endif
   p->queue_level = 0;
   p->queue_enter_time = 0;
   p->ready_order = 0;
@@ -396,6 +418,13 @@ userinit(void)
   acquire(&p->lock);
   mlfq_ready(p);
   mlfq_unlock();
+#elif defined(SCHEDULER_CFS)
+  release(&p->lock);
+  cfs_lock();
+  cfs_update_min();
+  acquire(&p->lock);
+  cfs_ready(p);
+  cfs_unlock();
 #else
   p->queue_enter_time = r_time();
   p->state = RUNNABLE;
@@ -533,11 +562,17 @@ kfork(void)
 
 #ifdef SCHEDULER_MLFQ
   mlfq_lock();
+#elif defined(SCHEDULER_CFS)
+  cfs_lock();
+  cfs_update_min();
 #endif
   acquire(&np->lock);
 #ifdef SCHEDULER_MLFQ
   mlfq_ready(np);
   mlfq_unlock();
+#elif defined(SCHEDULER_CFS)
+  cfs_ready(np);
+  cfs_unlock();
 #else
   np->queue_enter_time = r_time();
   np->state = RUNNABLE;
@@ -595,10 +630,17 @@ kexit(int status)
   // Parent might be sleeping in wait().
   wakeup(p->parent);
 
+#ifdef SCHEDULER_CFS
+  cfs_lock();
+  cfs_update_min();
+#endif
   acquire(&p->lock);
 
   p->xstate = status;
   p->state = ZOMBIE;
+#ifdef SCHEDULER_CFS
+  cfs_unlock();
+#endif
 
   release(&wait_lock);
 
@@ -1350,6 +1392,9 @@ runproc(struct proc *p, struct cpu *c)
 #endif
 #endif
   release(&p->lock);
+#ifdef SCHEDULER_CFS
+  cfs_trace_drain();
+#endif
 #if defined(MLFQ_AGING_TEST) || defined(MLFQ_AGING_TRACE)
   mlfq_end(&ending);
 #endif
@@ -1413,6 +1458,12 @@ scheduler(void)
     int found = 0;
 #ifdef SCHEDULER_MLFQ
     p = mlfq_pick();
+    if (p) {
+      runproc(p, c);
+      found = 1;
+    }
+#elif defined(SCHEDULER_CFS)
+    p = cfs_pick();
     if (p) {
       runproc(p, c);
       found = 1;
@@ -1485,8 +1536,10 @@ quantum_tick(void)
   }
   release(&p->lock);
   return preempt;
+#elif defined(SCHEDULER_CFS)
+  return cfs_tick();
 #else
-  // Preserve the original RR behavior, including the temporary CFS policy.
+  // Preserve the original RR behavior.
   return 1;
 #endif
 }
@@ -1498,11 +1551,17 @@ yield(void)
   struct proc *p = myproc();
 #ifdef SCHEDULER_MLFQ
   mlfq_lock();
+#elif defined(SCHEDULER_CFS)
+  cfs_lock();
 #endif
   acquire(&p->lock);
 #ifdef SCHEDULER_MLFQ
   mlfq_ready(p);
   mlfq_unlock();
+#elif defined(SCHEDULER_CFS)
+  // A yield preserves accumulated vruntime; it is not a wakeup admission.
+  p->state = RUNNABLE;
+  cfs_unlock();
 #else
   p->queue_enter_time = r_time();
   p->state = RUNNABLE;
@@ -1567,11 +1626,23 @@ sleep(void)
 {
   struct proc *p = myproc();
 
+#ifdef SCHEDULER_CFS
+  cfs_lock();
+  cfs_update_min();
+  acquire(&p->lock);
+  int sleeping = p->chan != 0;
+  if (sleeping)
+    p->state = SLEEPING;
+  cfs_unlock();
+  if (sleeping)
+    sched();
+#else
   acquire(&p->lock);
   if (p->chan != 0) {
     p->state = SLEEPING;
     sched();
   }
+#endif
   release(&p->lock);
 }
 
@@ -1583,6 +1654,9 @@ wakeup(void *chan)
 
 #ifdef SCHEDULER_MLFQ
   mlfq_lock();
+#elif defined(SCHEDULER_CFS)
+  cfs_lock();
+  cfs_update_min();
 #endif
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
@@ -1596,6 +1670,8 @@ wakeup(void *chan)
       if (p->state == SLEEPING) {
 #ifdef SCHEDULER_MLFQ
         mlfq_ready(p);
+#elif defined(SCHEDULER_CFS)
+        cfs_ready(p);
 #else
         p->queue_enter_time = r_time();
         p->state = RUNNABLE;
@@ -1606,6 +1682,8 @@ wakeup(void *chan)
   }
 #ifdef SCHEDULER_MLFQ
   mlfq_unlock();
+#elif defined(SCHEDULER_CFS)
+  cfs_unlock();
 #endif
 }
 
@@ -1622,6 +1700,9 @@ kkill(int pid)
 
 #ifdef SCHEDULER_MLFQ
   mlfq_lock();
+#elif defined(SCHEDULER_CFS)
+  cfs_lock();
+  cfs_update_min();
 #endif
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
@@ -1631,6 +1712,8 @@ kkill(int pid)
         // Wake process from sleep().
 #ifdef SCHEDULER_MLFQ
         mlfq_ready(p);
+#elif defined(SCHEDULER_CFS)
+        cfs_ready(p);
 #else
         p->queue_enter_time = r_time();
         p->state = RUNNABLE;
@@ -1639,6 +1722,8 @@ kkill(int pid)
       release(&p->lock);
 #ifdef SCHEDULER_MLFQ
       mlfq_unlock();
+#elif defined(SCHEDULER_CFS)
+      cfs_unlock();
 #endif
       return 0;
     }
@@ -1646,6 +1731,8 @@ kkill(int pid)
   }
 #ifdef SCHEDULER_MLFQ
   mlfq_unlock();
+#elif defined(SCHEDULER_CFS)
+  cfs_unlock();
 #endif
   return -1;
 }
@@ -1727,6 +1814,11 @@ procdump(void)
     else
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
+#ifdef SCHEDULER_CFS
+    // Deliberately unlocked, like the existing emergency dump. Approximate
+    // observations avoid taking scheduler/process locks from console interrupt.
+    printk(" nice=%d vruntime=%lu", p->nice, p->vruntime);
+#endif
     printk("\n");
   }
 }

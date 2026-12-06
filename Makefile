@@ -19,6 +19,21 @@ MLFQ_SJF_TEST ?= 0
 MLFQ_SJF_TRACE ?= 0
 MLFQ_AGING_TEST ?= 0
 MLFQ_AGING_TRACE ?= 0
+CFS_TRACE ?= 0
+CFS_TEST ?= 0
+ifneq ($(CFS_TRACE),0)
+ifneq ($(CFS_TRACE),1)
+$(error CFS_TRACE must be 0 or 1)
+endif
+ifneq ($(SCHEDULER),CFS)
+$(error CFS_TRACE requires SCHEDULER=CFS)
+endif
+endif
+ifneq ($(CFS_TEST),0)
+ifneq ($(CFS_TEST),1)
+$(error CFS_TEST must be 0 or 1)
+endif
+endif
 ifneq ($(MLFQ_QUANTUM_TEST),0)
 ifneq ($(MLFQ_QUANTUM_TEST),1)
 $(error MLFQ_QUANTUM_TEST must be 0 or 1)
@@ -91,6 +106,7 @@ OBJS = \
   $K/main.o \
   $K/vm.o \
   $K/proc.o \
+  $K/cfs.o \
   $K/swtch.o \
   $K/trampoline.o \
   $K/trap.o \
@@ -144,6 +160,12 @@ DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
 CFLAGS += -DSCHEDULER_$(SCHEDULER)
+ifeq ($(CFS_TRACE),1)
+CFLAGS += -DCFS_TRACE
+endif
+ifeq ($(CFS_TEST),1)
+CFLAGS += -DCFS_TEST
+endif
 ifdef RR_QUANTUM
 CFLAGS += -DRR_QUANTUM=$(RR_QUANTUM)
 endif
@@ -235,6 +257,7 @@ mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 
 UPROGS=\
 	$U/_cat\
+	$U/_cfstest\
 	$U/_echo\
 	$U/_fcfstest\
 	$U/_forktest\

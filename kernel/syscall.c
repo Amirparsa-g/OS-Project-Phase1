@@ -104,6 +104,10 @@ extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
 extern uint64 sys_getprocs(void);
+extern uint64 sys_setnice(void);
+#ifdef CFS_TEST
+extern uint64 sys_cfsinfo(void);
+#endif
 #ifdef MLFQ_QUANTUM_TEST
 extern uint64 sys_rrtest_q1(void);
 #endif
@@ -141,6 +145,10 @@ static uint64 (*syscalls[])(void) = {
   [SYS_close]   = sys_close,
   [SYS_sync]    = sys_sync,
   [SYS_getprocs] = sys_getprocs,
+  [SYS_setnice] = sys_setnice,
+#ifdef CFS_TEST
+  [SYS_cfsinfo] = sys_cfsinfo,
+#endif
 #ifdef MLFQ_QUANTUM_TEST
   [SYS_rrtest_q1] = sys_rrtest_q1,
 #endif

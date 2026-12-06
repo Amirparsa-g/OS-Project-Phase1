@@ -102,6 +102,20 @@ int             kwait(uint64);
 void            wakeup(void*);
 void            yield(void);
 int             quantum_tick(void);
+int             ksetnice(int, int);
+#ifdef SCHEDULER_CFS
+void            cfs_init(void);
+void            cfs_lock(void);
+void            cfs_unlock(void);
+void            cfs_update_min(void);
+void            cfs_ready(struct proc*);
+struct proc*    cfs_pick(void);
+int             cfs_tick(void);
+void            cfs_trace_drain(void);
+#endif
+#ifdef CFS_TEST
+int             cfs_diagnostic(int, uint64);
+#endif
 #ifdef SCHEDULER_MLFQ
 void            mlfq_lock(void);
 void            mlfq_unlock(void);

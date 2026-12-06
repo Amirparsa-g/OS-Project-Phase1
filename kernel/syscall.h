@@ -22,6 +22,10 @@
 #define SYS_close  21
 #define SYS_sync   22
 #define SYS_getprocs 23
+#define SYS_setnice 27
+#ifdef CFS_TEST
+#define SYS_cfsinfo 28
+#endif
 
 // Temporary self-promotion hook exists only in explicitly enabled test builds.
 #ifdef MLFQ_QUANTUM_TEST
