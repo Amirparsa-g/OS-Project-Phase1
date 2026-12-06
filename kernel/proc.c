@@ -32,6 +32,14 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+#ifdef SCHEDULER_MLFQ
+// Selection -> one p->lock. No other path takes this lock, and it is never
+// held across swtch, allocation, console output, or a tickslock acquisition.
+static struct spinlock mlfq_select_lock;
+static int next_queue = MLFQ_Q1;
+static int rr_next[2];
+#endif
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -57,6 +65,9 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#ifdef SCHEDULER_MLFQ
+  initlock(&mlfq_select_lock, "mlfq_select");
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -137,6 +148,9 @@ found:
   p->burst_time = DEFAULT_BURST_TIME;
   p->confidence = DEFAULT_CONFIDENCE;
   p->quantum_ticks = 0;
+#ifdef MLFQ_FCFS_TRACE
+  p->fcfs_ticks = 0;
+#endif
   p->shell_candidate = 0;
 
   // Allocate a trapframe page.
@@ -187,6 +201,9 @@ freeproc(struct proc *p)
   p->burst_time = 0;
   p->confidence = 0;
   p->quantum_ticks = 0;
+#ifdef MLFQ_FCFS_TRACE
+  p->fcfs_ticks = 0;
+#endif
   p->shell_candidate = 0;
   p->state = UNUSED;
 }
@@ -502,7 +519,136 @@ kwait(uint64 addr)
   }
 }
 
-// Selection still scans in RR order; MLFQ adds only Q1 quantum enforcement.
+#ifdef SCHEDULER_MLFQ
+// Caller holds mlfq_select_lock. Return with only the candidate's p->lock
+// additionally held. PID breaks timestamp ties, never primary FCFS ordering.
+static struct proc *
+fcfs_pick(void)
+{
+  // Bounded rescanning handles arrivals during a scan without spinning forever
+  // with interrupts off. New entries cannot precede a candidate older than cut.
+  for (int attempt = 0; attempt < 2; attempt++) {
+    uint64 cut = r_time();
+    struct proc *best = 0;
+    uint64 entry = 0;
+    int pid = 0;
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->queue_level == MLFQ_Q3 &&
+          (best == 0 || p->queue_enter_time < entry ||
+           (p->queue_enter_time == entry && p->pid < pid))) {
+        best = p;
+        entry = p->queue_enter_time;
+        pid = p->pid;
+      }
+      release(&p->lock);
+    }
+    if (best == 0)
+      return 0;
+    if (entry >= cut)
+      continue;
+    acquire(&best->lock);
+    if (best->state == RUNNABLE && best->pid == pid &&
+        best->queue_level == MLFQ_Q3 && best->queue_enter_time == entry)
+      return best;
+    release(&best->lock);
+  }
+  return 0;
+}
+
+// Temporary policy: rotate Q1/Q2/Q3 classes, skipping empty classes. Q1/Q2
+// use per-class RR cursors; Q3 uses FCFS. Strict priority and Q2 SJF come later.
+static struct proc *
+mlfq_pick(void)
+{
+  acquire(&mlfq_select_lock);
+  for (int offset = 0; offset < 3; offset++) {
+    int queue = (next_queue - 1 + offset) % 3 + 1;
+    struct proc *chosen = 0;
+    if (queue == MLFQ_Q3) {
+      chosen = fcfs_pick();
+    } else {
+      int cursor = rr_next[queue - MLFQ_Q1];
+      for (int i = 0; i < NPROC; i++) {
+        int slot = (cursor + i) % NPROC;
+        struct proc *p = &proc[slot];
+        acquire(&p->lock);
+        if (p->state == RUNNABLE && p->queue_level == queue) {
+          chosen = p;
+          rr_next[queue - MLFQ_Q1] = (slot + 1) % NPROC;
+          break;
+        }
+        release(&p->lock);
+      }
+    }
+    if (chosen) {
+      // Claim before another CPU can select. Retain p->lock for swtch handoff.
+      chosen->state = RUNNING;
+      next_queue = queue % 3 + 1;
+      release(&mlfq_select_lock);
+      return chosen;
+    }
+  }
+  release(&mlfq_select_lock);
+  return 0;
+}
+#endif
+
+// Run a locked process, retaining xv6's lock handoff across swtch. Release its
+// lock before returning or printing. MLFQ selection already claimed RUNNING.
+static void
+runproc(struct proc *p, struct cpu *c)
+{
+#ifdef MLFQ_FCFS_TRACE
+  int fcfs = p->queue_level == MLFQ_Q3;
+  int fcfs_pid = p->pid;
+  uint64 entry = p->queue_enter_time;
+  uint64 dispatch = r_time();
+  p->fcfs_ticks = 0;
+#endif
+#ifdef SCHEDULER_MLFQ
+  p->quantum_ticks = 0;
+#endif
+  p->state = RUNNING;
+  c->proc = p;
+  swtch(&c->context, &p->context);
+  mycpu()->intena = 0;
+  c->proc = 0;
+#ifdef MLFQ_QUANTUM_TRACE
+  int trace_pid = p->pid, trace_queue = p->queue_level;
+  uint trace_ticks = p->quantum_ticks;
+  enum procstate trace_state = p->state;
+#endif
+#ifdef MLFQ_FCFS_TRACE
+  uint fcfs_ticks = p->fcfs_ticks;
+  int end_queue = p->queue_level;
+  enum procstate end_state = p->state;
+  uint64 end = r_time();
+#endif
+  release(&p->lock);
+#ifdef MLFQ_QUANTUM_TRACE
+  if (trace_queue == MLFQ_Q1 && (trace_ticks > 0 || trace_state == ZOMBIE)) {
+    char *event = trace_state == ZOMBIE ? "exit" :
+                  trace_state == SLEEPING ? "sleep" :
+                  trace_ticks >= RR_QUANTUM ? "expire" : "early-yield";
+    printk("quantum: cpu=%d pid=%d q=%d ticks=%u limit=%u event=%s\n",
+           cpuid(), trace_pid, trace_queue, trace_ticks, (uint)RR_QUANTUM, event);
+  }
+#endif
+#ifdef MLFQ_FCFS_TRACE
+  // Defer both records until the turn ends: no printing with p/selection locks
+  // held, and no pre-dispatch console interference. Omit zero-tick sleeps.
+  if (fcfs && (fcfs_ticks > 0 || end_state == ZOMBIE)) {
+    char *event = end_state == ZOMBIE ? "exit" :
+                  end_state == SLEEPING ? "sleep" : "yield";
+    printk("fcfs: cpu=%d pid=%d q=3 entry=%lu time=%lu event=dispatch\n"
+           "fcfs: cpu=%d pid=%d q=%d time=%lu ticks=%u event=%s\n",
+           cpuid(), fcfs_pid, entry, dispatch, cpuid(), fcfs_pid, end_queue,
+           end, fcfs_ticks, event);
+  }
+#endif
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -527,56 +673,23 @@ scheduler(void)
     intr_off();
 
     int found = 0;
+#ifdef SCHEDULER_MLFQ
+    p = mlfq_pick();
+    if (p) {
+      runproc(p, c);
+      found = 1;
+    }
+#else
     for (p = proc; p < &proc[NPROC]; p++) {
-#ifdef MLFQ_QUANTUM_TRACE
-      int trace_pid = 0, trace_queue = 0;
-      uint trace_ticks = 0;
-      enum procstate trace_state = UNUSED;
-#endif
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-#ifdef SCHEDULER_MLFQ
-        // A fresh turn follows every yield, wakeup, or process migration.
-        p->quantum_ticks = 0;
-#endif
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
+        runproc(p, c);
         found = 1;
-#ifdef MLFQ_QUANTUM_TRACE
-        // Copy the completed turn under the lock, but print after releasing it.
-        // Omit zero-tick sleeps (e.g. UART writes) to avoid console flooding.
-        if (p->queue_level == MLFQ_Q1 &&
-            (p->quantum_ticks > 0 || p->state == ZOMBIE)) {
-          trace_pid = p->pid;
-          trace_queue = p->queue_level;
-          trace_ticks = p->quantum_ticks;
-          trace_state = p->state;
-        }
-#endif
+      } else {
+        release(&p->lock);
       }
-      release(&p->lock);
-#ifdef MLFQ_QUANTUM_TRACE
-      if (trace_pid) {
-        char *event = trace_state == ZOMBIE ? "exit" :
-                      trace_state == SLEEPING ? "sleep" :
-                      trace_ticks >= RR_QUANTUM ? "expire" : "early-yield";
-        printk("quantum: cpu=%d pid=%d q=%d ticks=%u limit=%u event=%s\n",
-               cpuid(), trace_pid, trace_queue, trace_ticks, (uint)RR_QUANTUM,
-               event);
-      }
-#endif
     }
+#endif
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
@@ -624,6 +737,13 @@ quantum_tick(void)
   if (p->queue_level == MLFQ_Q1) {
     p->quantum_ticks++;
     preempt = p->quantum_ticks >= RR_QUANTUM;
+  } else if (p->queue_level == MLFQ_Q3) {
+    // Keep timer delivery, clock updates, wakeups, and kill handling active.
+    preempt = 0;
+#ifdef MLFQ_FCFS_TRACE
+    if (p->fcfs_ticks != ~0U)
+      p->fcfs_ticks++;
+#endif
   }
   release(&p->lock);
   return preempt;

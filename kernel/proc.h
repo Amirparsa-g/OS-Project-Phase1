@@ -98,6 +98,9 @@ struct proc {
   int burst_time;
   int confidence;       // 0..100
   uint quantum_ticks;   // Q1 timer interrupts in the current MLFQ turn
+#ifdef MLFQ_FCFS_TRACE
+  uint fcfs_ticks;      // delivered Q3 timer interrupts; diagnostics only
+#endif
   int shell_candidate; // init child awaiting its first successful exec
 
   // wait_lock must be held when using this:
