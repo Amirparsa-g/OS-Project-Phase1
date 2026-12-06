@@ -55,6 +55,19 @@ sys_rrtest_q1(void)
 }
 #endif
 
+#ifdef MLFQ_SJF_TEST
+uint64
+sys_sjfdiag(void)
+{
+  int op, value;
+  uint64 arg;
+  argint(0, &op);
+  argaddr(1, &arg);
+  argint(2, &value);
+  return sjf_diagnostic(op, arg, value);
+}
+#endif
+
 uint64
 sys_wait(void)
 {

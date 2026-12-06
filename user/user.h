@@ -26,6 +26,9 @@ int getprocs(struct pinfo *, int);
 #ifdef MLFQ_QUANTUM_TEST
 int rrtest_q1(void);
 #endif
+#ifdef MLFQ_SJF_TEST
+int sjfdiag(int, uint64, int);
+#endif
 char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);

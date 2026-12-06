@@ -27,3 +27,6 @@
 #ifdef MLFQ_QUANTUM_TEST
 #define SYS_rrtest_q1 24
 #endif
+#ifdef MLFQ_SJF_TEST
+#define SYS_sjfdiag 25
+#endif

@@ -2,7 +2,7 @@ K=kernel
 U=user
 
 # Run make clean when changing scheduler, quantum, or debug build options.
-# MLFQ has Q1 quantum and Q3 FCFS; strict priority/Q2 SJF remain deferred.
+# MLFQ has Q1 RR, Q2 probabilistic SJF, and Q3 FCFS; strict priority is deferred.
 SCHEDULER ?= RR
 ifneq ($(words $(SCHEDULER)),1)
 $(error SCHEDULER must be exactly one of RR, MLFQ, or CFS)
@@ -15,6 +15,8 @@ endif
 MLFQ_QUANTUM_TEST ?= 0
 MLFQ_QUANTUM_TRACE ?= 0
 MLFQ_FCFS_TRACE ?= 0
+MLFQ_SJF_TEST ?= 0
+MLFQ_SJF_TRACE ?= 0
 ifneq ($(MLFQ_QUANTUM_TEST),0)
 ifneq ($(MLFQ_QUANTUM_TEST),1)
 $(error MLFQ_QUANTUM_TEST must be 0 or 1)
@@ -38,6 +40,23 @@ $(error MLFQ_FCFS_TRACE must be 0 or 1)
 endif
 ifneq ($(SCHEDULER),MLFQ)
 $(error MLFQ_FCFS_TRACE requires SCHEDULER=MLFQ)
+endif
+endif
+
+ifneq ($(MLFQ_SJF_TEST),0)
+ifneq ($(MLFQ_SJF_TEST),1)
+$(error MLFQ_SJF_TEST must be 0 or 1)
+endif
+ifneq ($(SCHEDULER),MLFQ)
+$(error MLFQ_SJF_TEST requires SCHEDULER=MLFQ)
+endif
+endif
+ifneq ($(MLFQ_SJF_TRACE),0)
+ifneq ($(MLFQ_SJF_TRACE),1)
+$(error MLFQ_SJF_TRACE must be 0 or 1)
+endif
+ifneq ($(SCHEDULER),MLFQ)
+$(error MLFQ_SJF_TRACE requires SCHEDULER=MLFQ)
 endif
 endif
 
@@ -117,6 +136,12 @@ CFLAGS += -DMLFQ_QUANTUM_TRACE
 endif
 ifeq ($(MLFQ_FCFS_TRACE),1)
 CFLAGS += -DMLFQ_FCFS_TRACE
+endif
+ifeq ($(MLFQ_SJF_TEST),1)
+CFLAGS += -DMLFQ_SJF_TEST
+endif
+ifeq ($(MLFQ_SJF_TRACE),1)
+CFLAGS += -DMLFQ_SJF_TRACE
 endif
 CFLAGS += -march=rv64gc
 CFLAGS += -std=gnu99
@@ -199,6 +224,7 @@ UPROGS=\
 	$U/_rm\
 	$U/_rrtest\
 	$U/_sh\
+	$U/_sjftest\
 	$U/_stressfs\
 	$U/_usertests\
 	$U/_grind\

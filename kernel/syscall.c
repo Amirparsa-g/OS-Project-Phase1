@@ -107,6 +107,9 @@ extern uint64 sys_getprocs(void);
 #ifdef MLFQ_QUANTUM_TEST
 extern uint64 sys_rrtest_q1(void);
 #endif
+#ifdef MLFQ_SJF_TEST
+extern uint64 sys_sjfdiag(void);
+#endif
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -137,6 +140,9 @@ static uint64 (*syscalls[])(void) = {
   [SYS_getprocs] = sys_getprocs,
 #ifdef MLFQ_QUANTUM_TEST
   [SYS_rrtest_q1] = sys_rrtest_q1,
+#endif
+#ifdef MLFQ_SJF_TEST
+  [SYS_sjfdiag] = sys_sjfdiag,
 #endif
   // clang-format on
 };

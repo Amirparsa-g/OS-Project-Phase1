@@ -13,7 +13,7 @@
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
 
-// MLFQ Q1 quantum and Q3 FCFS are active; strict priority/SJF/aging are deferred.
+// Queue policies are active; strict cross-queue priority and aging are deferred.
 #define MLFQ_Q1             1         // highest priority, Round Robin
 #define MLFQ_Q2             2         // intermediate priority, approximate SJF
 #define MLFQ_Q3             3         // lowest priority, non-preemptive FCFS
@@ -24,7 +24,8 @@
 #error RR_QUANTUM must be positive and fit in quantum_ticks
 #endif
 #if (defined(MLFQ_QUANTUM_TEST) || defined(MLFQ_QUANTUM_TRACE) || \
-     defined(MLFQ_FCFS_TRACE)) && \
+     defined(MLFQ_FCFS_TRACE) || defined(MLFQ_SJF_TEST) || \
+     defined(MLFQ_SJF_TRACE)) && \
     !defined(SCHEDULER_MLFQ)
 #error MLFQ test and trace options require SCHEDULER_MLFQ
 #endif

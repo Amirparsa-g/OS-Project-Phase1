@@ -6,11 +6,15 @@
 #include "proc.h"
 #include "defs.h"
 #include "pinfo.h"
+#ifdef MLFQ_SJF_TEST
+#include "sjfdiag.h"
+#endif
 
 _Static_assert(NPROC * sizeof(struct pinfo) <= PGSIZE,
                "pinfo snapshot exceeds one page");
 _Static_assert(DEFAULT_CONFIDENCE >= 0 && DEFAULT_CONFIDENCE <= 100,
                "default confidence must be in 0..100");
+_Static_assert(sizeof(uint32) * __CHAR_BIT__ == 32, "LCG needs uint32");
 
 struct cpu cpus[NCPU];
 
@@ -38,6 +42,40 @@ struct spinlock wait_lock;
 static struct spinlock mlfq_select_lock;
 static int next_queue = MLFQ_Q1;
 static int rr_next[2];
+
+// Shared snapshots and LCG state are used only with mlfq_select_lock held.
+// Keep NPROC-sized storage off the one-page kernel stack.
+struct sjf_candidate {
+  struct proc *p;
+  uint64 entry;
+  int pid, burst, confidence, random;
+};
+static struct sjf_candidate sjf_candidates[NPROC];
+static uint32 sjf_lcg;
+
+#ifdef MLFQ_SJF_TEST
+static struct {
+  int armed, count, selected, draws, dispatches;
+  int pids[NPROC], random[NPROC], history[NPROC];
+} sjf_observed;
+#endif
+
+#ifdef MLFQ_SJF_TRACE
+#define SJF_TRACE_ROUNDS 24
+#define SJF_TRACE_STEPS 8
+struct sjf_trace_step {
+  int pid, burst, confidence, random, final;
+};
+// A CPU owns its pending trace until runproc returns. It cannot start another
+// scheduler decision before that; other CPUs have separate trace slots.
+static struct sjf_trace {
+  uint64 round;
+  int active, count, selected, shown, omitted, retries, final, last;
+  struct sjf_trace_step step[SJF_TRACE_STEPS];
+} sjf_traces[NCPU];
+static uint64 sjf_round;
+static int sjf_trace_records;
+#endif
 #endif
 
 // Allocate a page for each process's kernel stack.
@@ -67,6 +105,9 @@ procinit(void)
   initlock(&wait_lock, "wait_lock");
 #ifdef SCHEDULER_MLFQ
   initlock(&mlfq_select_lock, "mlfq_select");
+  // Seed once, before other CPUs enter scheduler. This is not an entropy source
+  // suitable for security; explicit deterministic seeding is diagnostic-only.
+  sjf_lcg = (uint32)r_time();
 #endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
@@ -520,6 +561,210 @@ kwait(uint64 addr)
 }
 
 #ifdef SCHEDULER_MLFQ
+// Full-period uint32 LCG: c is odd and a-1 is divisible by 4, so the state
+// period modulo 2^32 is 2^32. Unsigned arithmetic supplies the modulus.
+// %100 is assignment-mandated; it has slight bias and correlated low bits.
+// Caller holds mlfq_select_lock. Never reseed during ordinary selection.
+static uint
+sjf_random(void)
+{
+  sjf_lcg = sjf_lcg * 1664525U + 1013904223U;
+  return sjf_lcg % 100U;
+}
+
+static int
+sjf_valid(struct sjf_candidate *s)
+{
+  struct proc *p = s->p; // caller holds this process's lock
+  return p->state == RUNNABLE && p->pid == s->pid &&
+         p->queue_level == MLFQ_Q2 && p->queue_enter_time == s->entry &&
+         p->burst_time == s->burst && p->confidence == s->confidence;
+}
+
+#if defined(MLFQ_SJF_TEST) || defined(MLFQ_SJF_TRACE)
+// Record actual successful choices, not a second invocation of the policy.
+// Called with selection lock and the chosen process lock held; no printing.
+static void
+sjf_record(int count, int selected, int attempt)
+{
+  (void)attempt;
+#ifdef MLFQ_SJF_TEST
+  if (sjf_observed.armed) {
+    if (sjf_observed.selected == 0) {
+      sjf_observed.count = count;
+      sjf_observed.selected = sjf_candidates[selected].pid;
+      for (int i = 0; i < count; i++) {
+        sjf_observed.pids[i] = sjf_candidates[i].pid;
+        sjf_observed.random[i] = sjf_candidates[i].random;
+        if (sjf_candidates[i].random >= 0)
+          sjf_observed.draws++;
+      }
+    }
+    if (sjf_observed.dispatches < NPROC)
+      sjf_observed.history[sjf_observed.dispatches] = sjf_candidates[selected].pid;
+    if (sjf_observed.dispatches <= NPROC)
+      sjf_observed.dispatches++;
+  }
+#endif
+#ifdef MLFQ_SJF_TRACE
+  uint64 round = ++sjf_round;
+  if (sjf_trace_records < SJF_TRACE_ROUNDS) {
+    struct sjf_trace *t = &sjf_traces[cpuid()];
+    t->active = 1;
+    t->round = round;
+    t->count = count;
+    t->selected = sjf_candidates[selected].pid;
+    t->shown = selected + 1;
+    if (t->shown > SJF_TRACE_STEPS)
+      t->shown = SJF_TRACE_STEPS;
+    t->omitted = selected + 1 - t->shown;
+    t->retries = attempt;
+    t->final = selected == count - 1;
+    t->last = ++sjf_trace_records == SJF_TRACE_ROUNDS;
+    for (int i = 0; i < t->shown; i++) {
+      t->step[i].pid = sjf_candidates[i].pid;
+      t->step[i].burst = sjf_candidates[i].burst;
+      t->step[i].confidence = sjf_candidates[i].confidence;
+      t->step[i].random = sjf_candidates[i].random;
+      t->step[i].final = i == count - 1;
+    }
+  }
+#endif
+}
+#endif
+
+// Snapshot, sort (burst, PID), and apply the assignment's inclusive comparison.
+// New arrivals after the snapshot join the next decision. Never skip an invalid
+// snapshot entry and accidentally turn some other entry into the final one.
+static struct proc *
+sjf_pick(void)
+{
+  for (int attempt = 0; attempt < 2; attempt++) {
+    int count = 0;
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->queue_level == MLFQ_Q2) {
+        struct sjf_candidate s = {p, p->queue_enter_time, p->pid,
+                                  p->burst_time, p->confidence, -1};
+        int j = count++;
+        while (j > 0 && (sjf_candidates[j - 1].burst > s.burst ||
+               (sjf_candidates[j - 1].burst == s.burst &&
+                sjf_candidates[j - 1].pid > s.pid))) {
+          sjf_candidates[j] = sjf_candidates[j - 1];
+          j--;
+        }
+        sjf_candidates[j] = s;
+      }
+      release(&p->lock);
+    }
+    if (count == 0)
+      return 0;
+    int stable = 1;
+    for (int i = 0; i < count; i++) {
+      acquire(&sjf_candidates[i].p->lock);
+      stable = sjf_valid(&sjf_candidates[i]);
+      release(&sjf_candidates[i].p->lock);
+      if (!stable)
+        break;
+    }
+    if (!stable)
+      continue;
+    for (int i = 0; i < count; i++) {
+      struct sjf_candidate *s = &sjf_candidates[i];
+      acquire(&s->p->lock);
+      if (!sjf_valid(s)) {
+        release(&s->p->lock);
+        break; // fresh snapshot on the next bounded attempt
+      }
+      // Short-circuit: the final candidate consumes no random number.
+      if (i == count - 1 || (s->random = sjf_random()) <= s->confidence) {
+#if defined(MLFQ_SJF_TEST) || defined(MLFQ_SJF_TRACE)
+        sjf_record(count, i, attempt);
+#endif
+        return s->p; // process lock retained for claim and swtch handoff
+      }
+      release(&s->p->lock);
+    }
+  }
+  return 0;
+}
+
+#ifdef MLFQ_SJF_TEST
+// Test-only, scalar interface: no new user-memory copy path or production ABI.
+int
+sjf_diagnostic(int op, uint64 arg, int value)
+{
+  if (op == SJF_CONFIG) {
+    if (arg == 0 || arg > 0x7fffffffU || value < 0 || value > 100)
+      return -1;
+    struct proc *p = myproc();
+    acquire(&p->lock);
+    p->burst_time = arg;
+    p->confidence = value;
+    p->queue_level = MLFQ_Q2;
+    p->queue_enter_time = r_time();
+    p->waiting_ticks = 0;
+    p->quantum_ticks = 0;
+    release(&p->lock);
+    return 0;
+  }
+  if ((op == SJF_SEED && (arg > 0xffffffffU || value != 0)) ||
+      (op == SJF_RANDOM && (arg != 0 || value != 0)) ||
+      (op == SJF_READ && (arg > SJF_DISPATCH_PID || value < 0 || value >= NPROC)) ||
+      (op != SJF_SEED && op != SJF_RANDOM && op != SJF_READ))
+    return -1;
+
+  int result = -1;
+  acquire(&mlfq_select_lock);
+  if (op == SJF_SEED) {
+    sjf_lcg = (uint32)arg;
+    memset(&sjf_observed, 0, sizeof(sjf_observed));
+    sjf_observed.armed = 1;
+    result = 0;
+  } else if (op == SJF_RANDOM) {
+    result = sjf_random();
+  } else if (arg == SJF_PID || arg == SJF_DRAW) {
+    if (value < sjf_observed.count)
+      result = arg == SJF_PID ? sjf_observed.pids[value] : sjf_observed.random[value];
+  } else if (arg == SJF_DISPATCH_PID) {
+    if (value < sjf_observed.dispatches)
+      result = sjf_observed.history[value];
+  } else if (value == 0) {
+    if (arg == SJF_SELECTED)
+      result = sjf_observed.selected;
+    else if (arg == SJF_COUNT)
+      result = sjf_observed.count;
+    else if (arg == SJF_DRAWS)
+      result = sjf_observed.draws;
+    else if (arg == SJF_DISPATCHES)
+      result = sjf_observed.dispatches;
+  }
+  release(&mlfq_select_lock);
+  return result;
+}
+#endif
+
+#ifdef MLFQ_SJF_TRACE
+static void
+sjf_trace_print(void)
+{
+  struct sjf_trace *t = &sjf_traces[cpuid()];
+  if (!t->active)
+    return;
+  t->active = 0;
+  for (int i = 0; i < t->shown; i++) {
+    struct sjf_trace_step *s = &t->step[i];
+    char *action = s->final ? "final" : s->random <= s->confidence ? "accept" : "reject";
+    printk("sjf: cpu=%d round=%lu pid=%d burst=%d conf=%d random=%d action=%s\n",
+           cpuid(), t->round, s->pid, s->burst, s->confidence, s->random, action);
+  }
+  printk("sjf: cpu=%d round=%lu selected=%d candidates=%d final=%d omitted=%d retries=%d\n",
+         cpuid(), t->round, t->selected, t->count, t->final, t->omitted, t->retries);
+  if (t->last)
+    printk("sjf: trace limit reached; later decisions are not logged\n");
+}
+#endif
+
 // Caller holds mlfq_select_lock. Return with only the candidate's p->lock
 // additionally held. PID breaks timestamp ties, never primary FCFS ordering.
 static struct proc *
@@ -556,17 +801,22 @@ fcfs_pick(void)
   return 0;
 }
 
-// Temporary policy: rotate Q1/Q2/Q3 classes, skipping empty classes. Q1/Q2
-// use per-class RR cursors; Q3 uses FCFS. Strict priority and Q2 SJF come later.
+// Temporary policy: rotate Q1/Q2/Q3 classes, skipping empty classes. Q1 uses
+// its RR cursor, Q2 uses probabilistic SJF, Q3 uses FCFS. Strict priority later.
 static struct proc *
 mlfq_pick(void)
 {
   acquire(&mlfq_select_lock);
+#ifdef MLFQ_SJF_TRACE
+  sjf_traces[cpuid()].active = 0;
+#endif
   for (int offset = 0; offset < 3; offset++) {
     int queue = (next_queue - 1 + offset) % 3 + 1;
     struct proc *chosen = 0;
     if (queue == MLFQ_Q3) {
       chosen = fcfs_pick();
+    } else if (queue == MLFQ_Q2) {
+      chosen = sjf_pick();
     } else {
       int cursor = rr_next[queue - MLFQ_Q1];
       for (int i = 0; i < NPROC; i++) {
@@ -626,6 +876,9 @@ runproc(struct proc *p, struct cpu *c)
   uint64 end = r_time();
 #endif
   release(&p->lock);
+#ifdef MLFQ_SJF_TRACE
+  sjf_trace_print(); // deferred until this CPU's chosen process stops
+#endif
 #ifdef MLFQ_QUANTUM_TRACE
   if (trace_queue == MLFQ_Q1 && (trace_ticks > 0 || trace_state == ZOMBIE)) {
     char *event = trace_state == ZOMBIE ? "exit" :
